@@ -1,0 +1,168 @@
+import assert
+import bytes
+import crypto
+import http
+import lists
+import maps
+import oauth
+import options
+import results
+import strings
+import urls
+
+# A provider as it could be: it remembers what `start` asked for, and is strict when somebody wants a token.
+struct Asked do
+  code: String
+  challenge: String
+end
+
+fn at(port: Int, path: String) String, do: "http://127.0.0.1:#{port}#{path}"
+
+fn fake(port: Int, name: String) Provider do
+  oauth.google("me", "s&cret", "https://shop.example/done") with (name:, authorize_url: at(port, "/authorize"), token_url: at(port, "/token"), user_url: at(port, "/user"), extra: [("prompt", "consent")])
+end
+
+fn server(user: String, challenge: String) Address[HttpServer] do
+  spawn HttpServer(0, request -> answer(request, user, challenge))
+end
+
+fn answer(request: Request, user: String, challenge: String) Response do
+  match (request.method, request.path) do
+    ("POST", ["token"]) -> do
+      sent = http.body_text(request) |> results.then(urls.decode_query) |> results.unwrap |> maps.from
+      is = (name, value) -> maps.get(sent, name) == Some(value)
+      verifier = options.unwrap_or(maps.get(sent, "code_verifier"), "")
+      is_right = is("client_id", "me") and is("client_secret", "s&cret")
+      if is_right and is("grant_type", "refresh_token") and is("refresh_token", "r1") do
+        http.text("{\"access_token\": \"a2\", \"expires_in\": \"60\"}")
+      elsif is_right and is("grant_type", "authorization_code") and is("code", "good") and is("redirect_uri", "https://shop.example/done") and bytes.to_base64_url(crypto.sha256(strings.bytes(verifier))) == challenge do
+        http.text("{\"access_token\": \"a1\", \"refresh_token\": \"r1\", \"expires_in\": 3600, \"scope\": \"openid,email\", \"token_type\": \"bearer\"}")
+      elsif is("code", "page") do
+        http.text("<html>") with (status: 502)
+      elsif is("code", "moved") do
+        http.redirect("http://127.0.0.1:1/elsewhere")
+      else
+        # As GitHub does it.
+        http.text("{\"error\": \"bad_verification_code\", \"error_description\": \"The code is wrong.\"}")
+      end
+    end
+    ("GET", ["user"]) when maps.get(request.headers, "authorization") == Some("Bearer a1") -> http.text(user)
+    ("GET", ["user", "emails"]) when maps.get(request.headers, "authorization") == Some("Bearer a1") -> http.text("[{\"email\": \"old@example.com\", \"primary\": false, \"verified\": true}, {\"email\": \"ada@example.com\", \"primary\": true, \"verified\": true}]")
+    _ -> http.status(403)
+  end
+end
+
+ADA = "{\"sub\": \"7\", \"name\": \"Ada\", \"email\": \"ada@example.com\", \"email_verified\": true, \"picture\": \"https://x.example/a.png\"}"
+
+fn header(response: Response, name: String) String, do: lists.find(response.headers, h -> h[0] == name) |> options.map(h -> h[1]) |> options.unwrap_or("")
+
+# What the browser is sent away with: the parameters, and its cookie.
+fn begin(provider: Provider, back: String) (Map[String, String], String) do
+  response = oauth.start(provider, back)
+  assert.equal(response.status, 303)
+  parsed = urls.parse(header(response, "location")) |> results.unwrap
+  cookie = header(response, "set-cookie")
+  assert.is_true(strings.contains(cookie, "; HttpOnly") and strings.contains(cookie, "; Secure") and strings.contains(cookie, "SameSite=Lax") and strings.contains(cookie, "Max-Age=600"))
+  (maps.from(parsed.query), options.unwrap_or(lists.first(strings.split(cookie, ";")), ""))
+end
+
+fn back_with(query: Map[String, String], cookie: String) Request do
+  http.Request(method: "GET", path: ["done"], query:, headers: {"cookie": "other=1; " + cookie}, peer: "")
+end
+
+fn why(result: Result[Login, Problem]) String do
+  match result do
+    Err(Failed(why)) -> why
+    other -> panic("this is no mistake: #{other}")
+  end
+end
+
+# A whole login, with a server that knows what was asked for.
+fn go(user: String, change: fn(Provider) Provider, code: String) Result[Login, Problem] do
+  # The port is only known later, so the first look is for the parameters alone.
+  before = change(fake(1, "fake"))
+  asked, cookie = begin(before, "/cart?a=1")
+  line = server(user, options.unwrap(maps.get(asked, "code_challenge")))
+  port = call Port() on line
+  provider = change(fake(port, "fake"))
+  oauth.finish(provider, back_with({"code": code, "state": options.unwrap(maps.get(asked, "state"))}, cookie))
+end
+
+test "a login" do
+  asked, _ = begin(fake(1, "fake"), "/")
+  assert.equal(maps.get(asked, "client_id"), Some("me"))
+  assert.equal(maps.get(asked, "redirect_uri"), Some("https://shop.example/done"))
+  assert.equal(maps.get(asked, "scope"), Some("openid email profile"))
+  assert.equal((maps.get(asked, "response_type"), maps.get(asked, "code_challenge_method"), maps.get(asked, "prompt")), (Some("code"), Some("S256"), Some("consent")))
+  assert.is_true(not lists.any(maps.values(asked), v -> strings.contains(v, "cret")))
+  login = go(ADA, p -> p, "good") |> results.unwrap
+  assert.equal(login.user, oauth.User(provider: "fake", id: "7", name: "Ada", email: Some("ada@example.com"), picture: Some("https://x.example/a.png")))
+  assert.equal((login.back, login.tokens.access, login.tokens.refresh, login.tokens.scopes), ("/cart?a=1", "a1", Some("r1"), ["openid", "email"]))
+end
+
+test "an address that nobody has checked is not the email" do
+  for text in ["{\"sub\": \"7\", \"email\": \"ada@example.com\"}", "{\"sub\": \"7\", \"email\": \"ada@example.com\", \"email_verified\": false}", "{\"sub\": \"7\", \"email\": \"ada@example.com\", \"email_verified\": \"false\"}"] do
+    user = (go(text, p -> p, "good") |> results.unwrap).user
+    assert.equal((user.email, user.unverified_email, user.name), (None, Some("ada@example.com"), "ada@example.com"))
+  end
+  assert.equal((go("{\"sub\": \"7\", \"email\": \"a@b.c\", \"email_verified\": \"true\"}", p -> p, "good") |> results.unwrap).user.email, Some("a@b.c"))
+end
+
+test "GitHub and Discord have users of their own kind" do
+  github = go("{\"id\": 583231, \"login\": \"octocat\", \"name\": null, \"email\": \"shown@example.com\", \"avatar_url\": \"https://x.example/o\"}", p -> p with (read: oauth.github("", "", "").read), "good") |> results.unwrap
+  assert.equal(github.user, oauth.User(provider: "fake", id: "583231", name: "octocat", email: Some("ada@example.com"), picture: Some("https://x.example/o")))
+  read = oauth.discord("", "", "").read
+  discord = go("{\"id\": \"80351\", \"username\": \"nelly\", \"global_name\": \"Nelly\", \"avatar\": \"8342\", \"email\": \"n@example.com\", \"verified\": false}", p -> p with (read:), "good") |> results.unwrap
+  assert.equal(discord.user, oauth.User(provider: "fake", id: "80351", name: "Nelly", email: None, unverified_email: Some("n@example.com"), picture: Some("https://cdn.discordapp.com/avatars/80351/8342.png")))
+end
+
+test "only the browser that started can finish" do
+  provider = fake(1, "fake")
+  asked, cookie = begin(provider, "/")
+  code = options.unwrap(maps.get(asked, "state"))
+  good = {"code": "good", "state": code}
+  lost = "this browser has not started a login at fake, or not in the last 10 minutes"
+  # Another browser, another login, another provider, another secret, and a cookie that somebody changed.
+  assert.equal(why(oauth.finish(provider, back_with(good, ""))), lost)
+  _, other = begin(provider, "/")
+  assert.equal(why(oauth.finish(provider, back_with(good, other))), lost)
+  value = options.unwrap(strings.split_once(other, "="))[1]
+  name = options.unwrap(strings.split_once(cookie, "="))[0]
+  assert.equal(why(oauth.finish(provider, back_with(good, "#{name}=#{value}"))), lost)
+  assert.equal(why(oauth.finish(fake(1, "another"), back_with(good, cookie))), "this browser has not started a login at another, or not in the last 10 minutes")
+  assert.equal(why(oauth.finish(provider with (client_secret: "x"), back_with(good, cookie))), lost)
+  assert.equal(why(oauth.finish(provider, back_with(good, "#{name}=AAAA"))), lost)
+  assert.equal(why(oauth.finish(provider, back_with({"code": "good"}, cookie))), "the callback has no state")
+  assert.equal(why(oauth.finish(provider, back_with({"state": code}, cookie))), "the callback has no code")
+  # Nobody else can say that the user said no either.
+  assert.equal(why(oauth.finish(provider, back_with({"error": "access_denied", "state": code}, ""))), lost)
+  assert.equal(oauth.finish(provider, back_with({"error": "access_denied", "state": code}, cookie)), Err(Denied))
+  assert.equal(why(oauth.finish(provider, back_with({"error": "server_error", "state": code}, cookie))), "fake: server_error")
+end
+
+test "what a provider can answer" do
+  assert.equal(why(go(ADA, p -> p, "wrong")), "fake: bad_verification_code The code is wrong.")
+  assert.equal(why(go(ADA, p -> p, "page")), "fake answered with status 502, and no JSON")
+  # The secret does not go to another address.
+  assert.equal(why(go(ADA, p -> p, "moved")), "fake answered with status 303, and no JSON")
+  assert.equal(why(go("{\"name\": \"nobody\"}", p -> p, "good")), "fake did not say who it is")
+  assert.is_true(strings.starts_with(why(oauth.finish(fake(1, "fake"), back_with({"code": "x", "state": "y"}, ""))), "this browser"))
+end
+
+test "back is a path in this program" do
+  for text, wanted in {"/a/b?c=d#e": "/a/b?c=d#e", "": "/", "https://evil.example": "/", "//evil.example": "/", "/\\evil.example": "/", "/\t/evil.example": "/", "javascript:x": "/"} do
+    asked, cookie = begin(fake(1, "fake"), text)
+    port = call Port() on server(ADA, options.unwrap(maps.get(asked, "code_challenge")))
+    login = oauth.finish(fake(port, "fake"), back_with({"code": "good", "state": options.unwrap(maps.get(asked, "state"))}, cookie)) |> results.unwrap
+    assert.equal(login.back, wanted)
+  end
+end
+
+test "tokens can be refreshed" do
+  provider = fake(call Port() on server(ADA, ""), "fake")
+  tokens = oauth.refresh(provider, "r1") |> results.unwrap
+  # The old one stays good if there is no new one.
+  assert.equal((tokens.access, tokens.refresh), ("a2", Some("r1")))
+  assert.is_true(options.is_some(tokens.expires))
+  assert.is_true(results.is_err(oauth.refresh(provider, "r2")))
+end

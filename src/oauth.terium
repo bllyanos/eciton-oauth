@@ -1,0 +1,362 @@
+# Login with an account that somebody already has, at Google, GitHub, Microsoft, GitLab, Discord or any other
+# server that speaks OAuth 2.
+#
+# ```terium
+# #| import http
+# #| import oauth
+# GOOGLE = oauth.google("the client id", "the client secret", "https://shop.example/login/google/done")
+#
+# fn route(request: Request) Response do
+#   match request.path do
+#     ["login", "google"] -> oauth.start(GOOGLE, "/cart")
+#     ["login", "google", "done"] -> match oauth.finish(GOOGLE, request) do
+#       Ok(login) -> log_in(login.user) |> then_to(login.back)
+#       Err(Denied) -> http.redirect("/login")
+#       Err(Failed(why)) -> do
+#         log.warn("login failed", {"why": why})
+#         http.redirect("/login?failed=1")
+#       end
+#     end
+#     _ -> http.status(404)
+#   end
+# end
+# #| fn log_in(user: User) Response, do: http.text(user.name)
+# #| fn then_to(response: Response, _: String) Response, do: response
+# #| fn main(), do: io.print(route(http.Request(method: "GET", path: ["login", "google"], query: {}, headers: {}, peer: "")).status)
+# ```
+#
+# It uses the authorization code flow with PKCE. What has to be remembered until the browser returns is encrypted in a
+# cookie, so no database is needed, and any of several servers can finish a login.
+
+import bytes
+import crypto
+import http
+import json
+import lists
+import maps
+import options
+import results
+import strings
+import time
+import urls
+
+## A server for logins, and this program as it knows it. `google`, `github` and the others make one, and for
+## another server it can be made by hand, mostly with `oauth.read_openid` for `read`.
+pub struct Provider do
+  ## Becomes a part of `User`. Together with the id it says who somebody is, so do not change it later.
+  name: String
+  authorize_url: String
+  token_url: String
+  ## Where `read` finds out who has logged in.
+  user_url: String
+  scopes: List[String]
+  client_id: String
+  client_secret: String
+  ## The URL of this program that calls `finish`. The provider has to know exactly this one.
+  callback: String
+  ## More parameters for the page of the provider, like `[("prompt", "select_account")]`.
+  extra: List[(String, String)] = []
+  read: fn(Provider, Tokens) Result[User, String]
+end
+
+## Who has logged in.
+##
+## Recognize people by `provider` and `id` together, which never change. An email address can go to somebody else.
+pub struct User do
+  provider: String
+  id: String
+  name: String
+  ## Only if the provider says that it belongs to this person.
+  email: Option[String]
+  ## An address that nobody has checked. Anybody may have typed it, so only use it to fill in a form.
+  unverified_email: Option[String] = None
+  picture: Option[String] = None
+end
+
+## What gives access to the data of the user at the provider. Only store it if you need that later, and encrypted.
+pub struct Tokens do
+  access: String
+  ## For `refresh`. Many providers only send it if they are asked to.
+  refresh: Option[String]
+  ## When `access` expires, as a timestamp in milliseconds.
+  expires: Option[Int]
+  ## What the user has allowed, which can be less than what was asked for.
+  scopes: List[String]
+end
+
+pub struct Login do
+  user: User
+  tokens: Tokens
+  ## The path that `start` got, to go on from there.
+  back: String
+end
+
+## Why a login did not succeed: the user said no, or something was wrong. `why` is for the log, and not for the user.
+pub type Problem =
+  | Denied
+  | Failed(why: String)
+
+# ---- the login
+
+# What the cookie has inside.
+struct Pending do
+  provider: String
+  state_code: String
+  verifier: String
+  back: String
+  expires: Int
+end
+
+PATIENCE = 600_000
+
+## Sends the browser to the page of the provider. `back` is the path in this program where the user wants to go
+## after the login. Anything else, like the URL of another site, becomes `/`.
+##
+## The user has 10 minutes. Several logins at the same time, in different tabs, do not disturb each other.
+pub fn start(provider: Provider, back: String) Response do
+  # Without a secret, everybody could make a valid cookie.
+  if provider.client_secret == "" do panic("oauth: the client secret of #{provider.name} is empty") end
+  # 32 random bytes each.
+  code = secret()
+  verifier = secret()
+  pending = Pending(provider: provider.name, state_code: code, verifier:, back: local(back), expires: time.now() + PATIENCE)
+  sealed = crypto.seal(key(provider), strings.bytes(json.write(pending))) |> results.unwrap
+  asked = [
+    ("response_type", "code"),
+    ("client_id", provider.client_id),
+    ("redirect_uri", provider.callback),
+    ("scope", lists.join(provider.scopes, " ")),
+    ("state", code),
+    ("code_challenge", challenge(verifier)),
+    ("code_challenge_method", "S256"),
+  ]
+  mark = if strings.contains(provider.authorize_url, "?") do "&" else "?" end
+  http.redirect(provider.authorize_url + mark + urls.encode_query(asked + provider.extra))
+    |> http.with_cookie(http.Cookie(name: cookie_name(code), value: bytes.to_base64_url(sealed), lifetime: Some(PATIENCE)))
+end
+
+## Finishes a login when the browser comes back to `callback`: checks that it is the same browser, exchanges the code, and
+## asks the provider who it is.
+##
+## Then start a session of your own, with a new token. The module `sessions` does so.
+pub fn finish(provider: Provider, request: Request) Result[Login, Problem] do
+  pending = pending_of(provider, request) |> results.map_err(why -> Failed(why:))?
+  # Only now, as anybody can lead a browser here with any parameters.
+  match maps.get(request.query, "error") do
+    Some("access_denied") -> Err(Denied)
+    Some(why) -> Err(Failed(why: strings.trim("#{provider.name}: #{why} #{options.unwrap_or(maps.get(request.query, "error_description"), "")}")))
+    None -> ask_who(provider, request, pending) |> results.map_err(why -> Failed(why:))
+  end
+end
+
+fn ask_who(provider: Provider, request: Request, pending: Pending) Result[Login, String] do
+  code = maps.get(request.query, "code") |> options.ok_or("the callback has no code")?
+  tokens = exchange(provider, None, [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", provider.callback), ("code_verifier", pending.verifier)])?
+  user = provider.read(provider, tokens)?
+  if user.id == "" do return Err("#{provider.name} did not say who it is") end
+  Ok(Login(user:, tokens:, back: pending.back))
+end
+
+fn pending_of(provider: Provider, request: Request) Result[Pending, String] do
+  lost = "this browser has not started a login at #{provider.name}, or not in the last 10 minutes"
+  code = maps.get(request.query, "state") |> options.ok_or("the callback has no state")?
+  text = maps.get(http.cookies(request), cookie_name(code)) |> options.ok_or(lost)?
+  sealed = bytes.from_base64_url(text) |> results.map_err(_ -> lost)?
+  found = crypto.open(key(provider), sealed) |> results.map_err(_ -> lost)?
+  pending: Pending = json.read(strings.from_bytes(found)?)?
+  # One login cannot be finished at another provider.
+  is_right = crypto.is_same(strings.bytes(pending.state_code), strings.bytes(code)) and pending.provider == provider.name and pending.expires > time.now()
+  if is_right do Ok(pending) else Err(lost) end
+end
+
+# Each login has a cookie of its own. The hash only shortens the name.
+fn cookie_name(code: String) String, do: "oauth_" + strings.slice(bytes.to_hex(crypto.sha256(strings.bytes(code))), 0, 16)
+
+# The key for the cookie comes from the client secret, which all servers of a program have and nobody else.
+fn key(provider: Provider) Bytes, do: crypto.hmac(strings.bytes(provider.client_secret), strings.bytes("tetramorium-oauth: the cookie of a login"))
+
+fn secret() String, do: bytes.to_base64_url(crypto.new_key())
+
+fn challenge(verifier: String) String, do: bytes.to_base64_url(crypto.sha256(strings.bytes(verifier)))
+
+# Only a path in this program. Browsers take `//evil.example` and `/\evil.example` for another site, and ignore
+# tabs and line breaks in between.
+fn local(back: String) String do
+  is_odd = lists.any(strings.chars(back), c -> c == "\\" or c < " ")
+  if strings.starts_with(back, "/") and not strings.starts_with(back, "//") and not is_odd do back else "/" end
+end
+
+# ---- tokens
+
+struct Answer do
+  access_token: Option[String]
+  refresh_token: Option[String]
+  expires_in: Option[Json]
+  scope: Option[String]
+  error: Option[String]
+  error_description: Option[String]
+end
+
+## Gets a new access token with the one for refreshing. The result has the refresh token to store from now on, which
+## some providers change every time.
+pub fn refresh(provider: Provider, refresh_token: String) Result[Tokens, String] do
+  exchange(provider, Some(refresh_token), [("grant_type", "refresh_token"), ("refresh_token", refresh_token)])
+end
+
+fn exchange(provider: Provider, before: Option[String], parts: List[(String, String)]) Result[Tokens, String] do
+  body = urls.encode_query(parts + [("client_id", provider.client_id), ("client_secret", provider.client_secret)])
+  # Nobody else may get the secret, so it follows no redirect.
+  response = http.send(http.Outgoing(
+    method: "POST",
+    url: provider.token_url,
+    headers: [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")],
+    body: strings.bytes(body),
+    timeout: 10_000,
+    follow: false,
+  ))
+    |> results.map_err(why -> "#{provider.name}: #{why}")?
+  answer: Answer = strings.from_bytes(response.body)
+    |> results.then(text -> json.read(text))
+    |> results.map_err(_ -> "#{provider.name} answered with status #{response.status}, and no JSON")?
+  # GitHub says what is wrong with status 200.
+  match (answer.error, answer.access_token) do
+    (Some(why), _) -> Err(strings.trim("#{provider.name}: #{why} #{options.unwrap_or(answer.error_description, "")}"))
+    (None, Some(access)) when access != "" -> Ok(Tokens(
+      access:,
+      refresh: if answer.refresh_token == None do before else answer.refresh_token end,
+      expires: options.then(answer.expires_in, seconds) |> options.map(s -> time.now() + s * 1000),
+      # GitHub separates them with commas.
+      scopes: strings.replace(options.unwrap_or(answer.scope, ""), ",", " ") |> strings.split(" ") |> lists.filter(s -> s != ""),
+    ))
+    _ -> Err("#{provider.name} answered with status #{response.status}, and no token")
+  end
+end
+
+# Some servers send it as text.
+fn seconds(value: Json) Option[Int], do: if json.as_int(value) == None do options.then(json.as_string(value), strings.parse_int) else json.as_int(value) end
+
+## Asks an API of the provider with the token of a user, and returns its JSON:
+## `oauth.get(login.tokens, "https://api.github.com/user/repos")`.
+pub fn get(tokens: Tokens, url: String) Result[Json, String] do
+  response = http.send(http.Outgoing(url:, headers: [("authorization", "Bearer " + tokens.access), ("accept", "application/json")], timeout: 10_000))?
+  text = strings.from_bytes(response.body)?
+  if response.status != 200 do return Err("#{url} answered with status #{response.status}") end
+  json.parse(text)
+end
+
+# ---- providers
+
+## Google. Make the client in the [Google Cloud console](https://console.cloud.google.com/apis/credentials).
+pub fn google(client_id: String, client_secret: String, callback: String) Provider do
+  Provider(
+    name: "google",
+    authorize_url: "https://accounts.google.com/o/oauth2/v2/auth",
+    token_url: "https://oauth2.googleapis.com/token",
+    user_url: "https://openidconnect.googleapis.com/v1/userinfo",
+    scopes: ["openid", "email", "profile"],
+    client_id:,
+    client_secret:,
+    callback:,
+    read: read_openid,
+  )
+end
+
+## Microsoft, for work, school and personal accounts. Make the client in the [Entra admin
+## center](https://entra.microsoft.com).
+##
+## Microsoft does not say whether an email address belongs to somebody, so it is in `unverified_email`. For
+## the accounts of a single organization, replace `common` in both URLs with its tenant id.
+pub fn microsoft(client_id: String, client_secret: String, callback: String) Provider do
+  Provider(
+    name: "microsoft",
+    authorize_url: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+    token_url: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+    user_url: "https://graph.microsoft.com/oidc/userinfo",
+    scopes: ["openid", "email", "profile"],
+    client_id:,
+    client_secret:,
+    callback:,
+    read: read_openid,
+  )
+end
+
+## GitLab. For a server of your own, change the URLs: they begin with its address.
+pub fn gitlab(client_id: String, client_secret: String, callback: String) Provider do
+  Provider(
+    name: "gitlab",
+    authorize_url: "https://gitlab.com/oauth/authorize",
+    token_url: "https://gitlab.com/oauth/token",
+    user_url: "https://gitlab.com/oauth/userinfo",
+    scopes: ["openid", "email", "profile"],
+    client_id:,
+    client_secret:,
+    callback:,
+    read: read_openid,
+  )
+end
+
+## GitHub, with an [OAuth app](https://github.com/settings/developers).
+pub fn github(client_id: String, client_secret: String, callback: String) Provider do
+  Provider(
+    name: "github",
+    authorize_url: "https://github.com/login/oauth/authorize",
+    token_url: "https://github.com/login/oauth/access_token",
+    user_url: "https://api.github.com/user",
+    scopes: ["read:user", "user:email"],
+    client_id:,
+    client_secret:,
+    callback:,
+    read: read_github,
+  )
+end
+
+## Discord. Make the client in the [developer portal](https://discord.com/developers/applications).
+pub fn discord(client_id: String, client_secret: String, callback: String) Provider do
+  Provider(
+    name: "discord",
+    authorize_url: "https://discord.com/oauth2/authorize",
+    token_url: "https://discord.com/api/oauth2/token",
+    user_url: "https://discord.com/api/users/@me",
+    scopes: ["identify", "email"],
+    client_id:,
+    client_secret:,
+    callback:,
+    read: read_discord,
+  )
+end
+
+## Reads the user from the `userinfo` endpoint of OpenID Connect, which most servers have.
+pub fn read_openid(provider: Provider, tokens: Tokens) Result[User, String] do
+  about = get(tokens, provider.user_url)?
+  email = text_of(about, "email")
+  # Some servers send it as text.
+  is_verified = json.get(about, "email_verified") == Some(Flag(value: true)) or text_of(about, "email_verified") == Some("true")
+  name = first_of([text_of(about, "name"), text_of(about, "nickname"), text_of(about, "preferred_username"), email])
+  Ok(user_of(provider, text_of(about, "sub"), name, email, is_verified, text_of(about, "picture")))
+end
+
+fn read_github(provider: Provider, tokens: Tokens) Result[User, String] do
+  about = get(tokens, provider.user_url)?
+  # The address in the profile is what somebody shows, and not always checked.
+  all = get(tokens, provider.user_url + "/emails") |> results.ok |> options.then(json.as_list) |> options.unwrap_or([])
+  is = (one, name) -> json.get(one, name) == Some(Flag(value: true))
+  email = lists.find(all, e -> is(e, "primary") and is(e, "verified")) |> options.then(e -> text_of(e, "email"))
+  id = json.get(about, "id") |> options.then(json.as_int) |> options.map(strings.from)
+  Ok(user_of(provider, id, first_of([text_of(about, "name"), text_of(about, "login")]), email, true, text_of(about, "avatar_url")))
+end
+
+fn read_discord(provider: Provider, tokens: Tokens) Result[User, String] do
+  about = get(tokens, provider.user_url)?
+  id = text_of(about, "id")
+  picture = text_of(about, "avatar") |> options.map(hash -> "https://cdn.discordapp.com/avatars/#{options.unwrap_or(id, "")}/#{hash}.png")
+  Ok(user_of(provider, id, first_of([text_of(about, "global_name"), text_of(about, "username")]), text_of(about, "email"), json.get(about, "verified") == Some(Flag(value: true)), picture))
+end
+
+fn user_of(provider: Provider, id: Option[String], name: String, email: Option[String], is_verified: Bool, picture: Option[String]) User do
+  User(provider: provider.name, id: options.unwrap_or(id, ""), name:, email: if is_verified do email else None end, unverified_email: if is_verified do None else email end, picture:)
+end
+
+fn first_of(all: List[Option[String]]) String, do: lists.find(all, options.is_some) |> options.then(found -> found) |> options.unwrap_or("")
+
+# What is empty is as good as not there.
+fn text_of(value: Json, name: String) Option[String], do: json.get(value, name) |> options.then(json.as_string) |> options.then(t -> if t == "" do None else Some(t) end)
