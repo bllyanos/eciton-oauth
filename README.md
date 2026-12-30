@@ -3,7 +3,7 @@
 Login with Google, GitHub, Microsoft, GitLab, Discord and other OAuth 2 servers, for
 [Eciton](https://github.com/bllyanos/eciton-lang).
 
-**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.7.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.8.
 
 ## Installation
 
@@ -45,7 +45,7 @@ fn route(request: Request) Response do
 end
 ```
 
-After the login, start a session with the module [`sessions`](https://terium.editiano.com/library/sessions.html), and go on to `login.back`.
+After the login, start a session with the module [`sessions`](https://eciton.editiano.com/library/sessions.html), and go on to `login.back`.
 
 ## Recognizing people
 
