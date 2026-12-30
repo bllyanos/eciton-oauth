@@ -1,0 +1,7 @@
+[package]
+name = "oauth"
+version = "0.1.0"
+eciton = "0.7"
+description = "Login with Google, GitHub, Microsoft, GitLab, Discord and other OAuth 2 servers for Eciton"
+license = "MIT OR Apache-2.0"
+repository = "github.com/bllyanos/eciton-oauth"

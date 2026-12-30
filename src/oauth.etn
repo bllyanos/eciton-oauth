@@ -1,7 +1,7 @@
 # Login with an account that somebody already has, at Google, GitHub, Microsoft, GitLab, Discord or any other
 # server that speaks OAuth 2.
 #
-# ```terium
+# ```eciton
 # #| import http
 # #| import oauth
 # GOOGLE = oauth.google("the client id", "the client secret", "https://shop.example/login/google/done")
@@ -173,7 +173,7 @@ end
 fn cookie_name(code: String) String, do: "oauth_" + strings.slice(bytes.to_hex(crypto.sha256(strings.bytes(code))), 0, 16)
 
 # The key for the cookie comes from the client secret, which all servers of a program have and nobody else.
-fn key(provider: Provider) Bytes, do: crypto.hmac(strings.bytes(provider.client_secret), strings.bytes("tetramorium-oauth: the cookie of a login"))
+fn key(provider: Provider) Bytes, do: crypto.hmac(strings.bytes(provider.client_secret), strings.bytes("eciton-oauth: the cookie of a login"))
 
 fn secret() String, do: bytes.to_base64_url(crypto.new_key())
 

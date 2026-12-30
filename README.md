@@ -1,14 +1,14 @@
-# tm-oauth
+# eciton-oauth
 
 Login with Google, GitHub, Microsoft, GitLab, Discord and other OAuth 2 servers, for
-[Tetramorium](https://github.com/bllyanos/tetramorium-lang).
+[Eciton](https://github.com/bllyanos/eciton-lang).
 
-**Status: experimental**, like Tetramorium itself. The API can change with every version. It needs Tetramorium 0.7.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.7.
 
 ## Installation
 
 ```sh
-terium add github.com/bllyanos/tm-oauth
+eciton add github.com/bllyanos/eciton-oauth
 ```
 
 ## Usage
@@ -16,7 +16,7 @@ terium add github.com/bllyanos/tm-oauth
 Register your program at the provider. You get a client id and a client secret, and say which URL the browser comes back to.
 Then a login takes two routes:
 
-```terium
+```eciton
 import http
 import log
 import oauth
@@ -67,7 +67,7 @@ to this person. Otherwise it is in `user.unverified_email`, and anybody may have
 For a server with OpenID Connect, like Keycloak or Auth0, make the provider yourself. The URLs are in its
 `/.well-known/openid-configuration`:
 
-```terium
+```eciton
 oauth.Provider(
   name: "keycloak",
   authorize_url: "https://id.example/realms/shop/protocol/openid-connect/auth",
@@ -91,7 +91,7 @@ For anything else, `read` is a function of your own. `oauth.get(tokens, url)` as
 ## Development
 
 ```sh
-terium test
+eciton test
 ```
 
 The tests use a provider of their own. No test logs in at the real ones.
