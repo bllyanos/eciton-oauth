@@ -1,4 +1,4 @@
-# tetramorium-oauth
+# tm-oauth
 
 Login with Google, GitHub, Microsoft, GitLab, Discord and other OAuth 2 servers, for
 [Tetramorium](https://github.com/bllyanos/tetramorium-lang).
@@ -8,7 +8,7 @@ Login with Google, GitHub, Microsoft, GitLab, Discord and other OAuth 2 servers,
 ## Installation
 
 ```sh
-terium add github.com/bllyanos/tetramorium-oauth
+terium add github.com/bllyanos/tm-oauth
 ```
 
 ## Usage
