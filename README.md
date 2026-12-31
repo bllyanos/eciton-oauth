@@ -3,7 +3,7 @@
 Login with Google, GitHub, Microsoft, GitLab, Discord and other OAuth 2 servers, for
 [Eciton](https://github.com/bllyanos/eciton-lang).
 
-**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.8.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.9.
 
 ## Installation
 
